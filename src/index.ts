@@ -15,8 +15,16 @@ const execAsync = promisify(exec);
 const app = express();
 const port = process.env.PORT || 3000;
 
+// Refuse to start without a real secret: a built-in fallback would let anyone
+// send forged pull request events that the server then acts on.
+const webhookSecret = process.env.GITHUB_WEBHOOK_SECRET;
+if (!webhookSecret) {
+    console.error('GITHUB_WEBHOOK_SECRET is not set. Refusing to start.');
+    process.exit(1);
+}
+
 const webhooks = new Webhooks({
-    secret: process.env.GITHUB_WEBHOOK_SECRET || 'development_secret',
+    secret: webhookSecret,
 });
 
 const octokit = new Octokit({
@@ -60,6 +68,11 @@ async function handlePullRequest({ payload }: any) {
     });
 
     const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), `spectra-ci-${pull_number}-`));
+    // Each scan writes its results to its own folder, so two pull requests
+    // scanned at once can't read each other's findings, and a failed scan
+    // can't post the previous scan's results.
+    const scanDir = path.join(tempDir, 'files');
+    const outDir = path.join(tempDir, 'out');
 
     try {
         // 2. Download and save changed files to temp directory
@@ -76,7 +89,8 @@ async function handlePullRequest({ payload }: any) {
 
             if (fileContent.type === 'file' && fileContent.content) {
                 const buffer = Buffer.from(fileContent.content, 'base64');
-                const filePath = path.join(tempDir, file.filename);
+                const filePath = path.join(scanDir, file.filename);
+                if (!filePath.startsWith(scanDir + path.sep)) continue;
                 
                 await fs.mkdir(path.dirname(filePath), { recursive: true });
                 await fs.writeFile(filePath, buffer);
@@ -89,11 +103,11 @@ async function handlePullRequest({ payload }: any) {
         
         try {
             try {
-                await execAsync(`chmod +x ./spectra-linux-amd64 && ./spectra-linux-amd64 scan "${tempDir}" --output json --quiet`);
+                await execAsync(`chmod +x ./spectra-linux-amd64 && ./spectra-linux-amd64 scan "${scanDir}" --output json --out-dir "${outDir}" --quiet`);
             } catch (execError) {
                 // spectra scan returns exit code 1 if vulnerabilities are found. We ignore the error and read the file anyway.
             }
-            const resultData = await fs.readFile(path.join(process.cwd(), 'spectra-out', 'spectra-findings.json'), 'utf-8');
+            const resultData = await fs.readFile(path.join(outDir, 'spectra-findings.json'), 'utf-8');
             const result = JSON.parse(resultData);
             findings = result.findings || [];
             aggregateQrs = result.aggregate_qrs || 0;
@@ -132,8 +146,8 @@ async function postPRComment(owner: string, repo: string, pull_number: number, c
     markdown += `|---|---|---|---|---|\n`;
 
     for (const f of findings) {
-        // Strip tempDir path from file_path
-        const relativePath = f.file_path.split(path.sep).slice(1).join('/');
+        // Spectra already reports paths relative to the scanned folder.
+        const relativePath = String(f.file_path).split(path.sep).join('/');
         markdown += `| \`${relativePath}:${f.line_number}\` | **${f.algorithm}** | ${f.qrs} | ${f.risk_band} | ${f.migration_effort} |\n`;
     }
 
